@@ -41,16 +41,14 @@ const parseDate = (value) => {
 
 // ADD BILL PAYMENT
 const addBillPayment = async (req, res) => {
+    let payment = null;
+    let billUpdated = false;
+
     try {
         const { id: billId } = req.params;
         const userId = req.user.userId;
 
-        const {
-            amount,
-            paymentDate,
-            transactionId,
-            notes
-        } = req.body || {};
+        const { amount, paymentDate, transactionId, notes } = req.body || {};
 
         if (!mongoose.isValidObjectId(billId)) {
             return res.status(400).json({
@@ -107,21 +105,16 @@ const addBillPayment = async (req, res) => {
         }
 
         const currentPaidAmount = bill.paidAmount || 0;
-        const balanceDue = bill.amount - currentPaidAmount;
+        const newPaidAmount = currentPaidAmount + amountInPaise;
 
-        if (balanceDue <= 0) {
-            return res.status(400).json({
-                success: false,
-                message: "This bill is already fully paid."
-            });
-        }
-
-        if (amountInPaise > balanceDue) {
+        if (newPaidAmount > bill.amount) {
             return res.status(400).json({
                 success: false,
                 message: "Payment cannot exceed the remaining balance."
             });
         }
+
+        let linkedTransactionId = null;
 
         if (transactionId !== undefined && transactionId !== null) {
             if (!mongoose.isValidObjectId(transactionId)) {
@@ -144,54 +137,79 @@ const addBillPayment = async (req, res) => {
                 });
             }
 
-            const alreadyLinked = await BillPayment.exists({
-                transactionId
-            });
-
-            if (alreadyLinked) {
-                return res.status(409).json({
-                    success: false,
-                    message: "This transaction is already linked to a bill payment."
-                });
-            }
+            linkedTransactionId = transaction._id;
         }
 
-        // Create payment history record.
-        const payment = await BillPayment.create({
+        // Create payment history before changing the bill balance.
+        payment = await BillPayment.create({
             userId,
             billId: bill._id,
             amount: amountInPaise,
             paymentDate: parsedPaymentDate,
-            transactionId: transactionId || null,
+            transactionId: linkedTransactionId,
             notes: notes ? notes.trim() : ""
         });
 
-        try {
-            bill.paidAmount = currentPaidAmount + amountInPaise;
-
-            if (bill.paidAmount === bill.amount) {
-                bill.paidDate = parsedPaymentDate;
+        const updatedBill = await Bill.findOneAndUpdate(
+            {
+                _id: bill._id,
+                userId,
+                amount: bill.amount,
+                paidAmount: currentPaidAmount,
+                status: { $ne: "cancelled" }
+            },
+            {
+                $set: {
+                    paidAmount: newPaidAmount,
+                    balanceDue: bill.amount - newPaidAmount,
+                    status: newPaidAmount === bill.amount ? "paid" : "partial",
+                    paidDate: newPaidAmount === bill.amount
+                        ? parsedPaymentDate
+                        : null
+                }
+            },
+            {
+                returnDocument: "after",
+                runValidators: true
             }
+        );
 
-            await bill.save();
-        } catch (saveError) {
-            // Roll back the payment record if bill update fails.
+        if (!updatedBill) {
             await BillPayment.deleteOne({
                 _id: payment._id,
                 userId
             });
 
-            throw saveError;
+            payment = null;
+
+            return res.status(409).json({
+                success: false,
+                message: "The bill was changed by another request. Please refresh and try again."
+            });
         }
+
+        billUpdated = true;
 
         return res.status(201).json({
             success: true,
             message: "Bill payment recorded successfully.",
             payment,
-            bill
+            bill: updatedBill
         });
     } catch (error) {
         console.error("Add Bill Payment Error:", error);
+
+        // Remove an uncommitted payment record.
+        if (payment && !billUpdated) {
+            try {
+                await BillPayment.deleteOne({
+                    _id: payment._id,
+                    userId: req.user.userId
+                });
+            } catch (rollbackError) {
+                console.error("Payment Rollback Error:", rollbackError);
+            }
+        }
 
         if (error.code === 11000) {
             return res.status(409).json({
@@ -262,6 +280,11 @@ const getBillPayments = async (req, res) => {
 
 // DELETE BILL PAYMENT
 const deleteBillPayment = async (req, res) => {
+    let bill = null;
+    let payment = null;
+    let updatedBill = null;
+    let billUpdated = false;
+
     try {
         const { id: billId, paymentId } = req.params;
         const userId = req.user.userId;
@@ -276,7 +299,7 @@ const deleteBillPayment = async (req, res) => {
             });
         }
 
-        const bill = await Bill.findOne({
+        bill = await Bill.findOne({
             _id: billId,
             userId
         });
@@ -288,7 +311,7 @@ const deleteBillPayment = async (req, res) => {
             });
         }
 
-        const payment = await BillPayment.findOne({
+        payment = await BillPayment.findOne({
             _id: paymentId,
             billId,
             userId
@@ -303,42 +326,104 @@ const deleteBillPayment = async (req, res) => {
 
         const previousPaidAmount = bill.paidAmount || 0;
 
-        if (payment.amount > previousPaidAmount) {
+        if (
+            !Number.isSafeInteger(previousPaidAmount) ||
+            payment.amount > previousPaidAmount
+        ) {
             return res.status(409).json({
                 success: false,
                 message: "Bill payment data is inconsistent. Please review this bill."
             });
         }
 
-        bill.paidAmount = previousPaidAmount - payment.amount;
+        const newPaidAmount = previousPaidAmount - payment.amount;
+        const isCancelled = bill.status === "cancelled";
 
-        if (bill.paidAmount < bill.amount) {
-            bill.paidDate = null;
+        updatedBill = await Bill.findOneAndUpdate(
+            {
+                _id: bill._id,
+                userId,
+                amount: bill.amount,
+                paidAmount: previousPaidAmount,
+                status: bill.status
+            },
+            {
+                $set: {
+                    paidAmount: newPaidAmount,
+                    balanceDue: bill.amount - newPaidAmount,
+                    status: isCancelled
+                        ? "cancelled"
+                        : newPaidAmount === 0
+                            ? "unpaid"
+                            : newPaidAmount === bill.amount
+                                ? "paid"
+                                : "partial",
+                    paidDate:
+                        isCancelled || newPaidAmount === bill.amount
+                            ? bill.paidDate
+                            : null
+                }
+            },
+            {
+                returnDocument: "after",
+                runValidators: true
+            }
+        );
+
+        if (!updatedBill) {
+            return res.status(409).json({
+                success: false,
+                message: "The bill was changed by another request. Please refresh and try again."
+            });
         }
 
-        await bill.save();
+        billUpdated = true;
 
-        try {
-            await BillPayment.deleteOne({
-                _id: payment._id,
-                billId,
-                userId
-            });
-        } catch (deleteError) {
-            // Restore the original bill total if deletion fails.
-            bill.paidAmount = previousPaidAmount;
-            await bill.save();
+        const deleteResult = await BillPayment.deleteOne({
+            _id: payment._id,
+            billId,
+            userId
+        });
 
-            throw deleteError;
+        if (deleteResult.deletedCount !== 1) {
+            throw new Error("Payment record could not be deleted.");
         }
 
         return res.status(200).json({
             success: true,
             message: "Bill payment deleted successfully.",
-            bill
+            bill: updatedBill
         });
     } catch (error) {
         console.error("Delete Bill Payment Error:", error);
+
+        // Attempt to restore the bill if payment deletion fails.
+        if (billUpdated && bill && payment && updatedBill) {
+            try {
+                await Bill.findOneAndUpdate(
+                    {
+                        _id: bill._id,
+                        userId: req.user.userId,
+                        amount: updatedBill.amount,
+                        paidAmount: updatedBill.paidAmount,
+                        status: updatedBill.status
+                    },
+                    {
+                        $set: {
+                            paidAmount: bill.paidAmount || 0,
+                            balanceDue: bill.balanceDue,
+                            status: bill.status,
+                            paidDate: bill.paidDate
+                        }
+                    },
+                    {
+                        runValidators: true
+                    }
+                );
+            } catch (rollbackError) {
+                console.error("Bill Rollback Error:", rollbackError);
+            }
+        }
 
         return res.status(500).json({
             success: false,

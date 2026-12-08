@@ -214,7 +214,7 @@ const markNotificationAsRead = async (req, res) => {
                 $set: { isRead: true }
             },
             {
-                new: true,
+                returnDocument: "after",
                 runValidators: true
             }
         );

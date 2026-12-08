@@ -320,7 +320,7 @@ const updateConversationTitle = async (req, res) => {
                 $set: { title: title.trim() }
             },
             {
-                new: true,
+                returnDocument: "after",
                 runValidators: true
             }
         );

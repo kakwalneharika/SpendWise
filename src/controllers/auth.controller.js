@@ -47,7 +47,7 @@ const registerUser = async (req, res) => {
             });
         }
 
-        if (password.length < 8 || password.length > 72) {
+        if (password.length < 8 || Buffer.byteLength(password, "utf8") > 72) {
             return res.status(400).json({
                 success: false,
                 message: "Password must be between 8 and 72 characters."
@@ -131,7 +131,7 @@ const loginUser = async (req, res) => {
         if (
             normalizedEmail.length > 254 ||
             !EMAIL_REGEX.test(normalizedEmail) ||
-            password.length > 72
+            Buffer.byteLength(password, "utf8") > 72
         ) {
             return res.status(401).json({
                 success: false,

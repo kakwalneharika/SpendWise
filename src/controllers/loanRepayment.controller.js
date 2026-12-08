@@ -71,6 +71,7 @@ const createLoanRepayment = async (req, res) => {
     let balanceUpdated = false;
     let updatedLoan = null;
     let amountInPaise = null;
+    let originalLoanStatus = null;
 
     try {
         const {
@@ -115,6 +116,7 @@ const createLoanRepayment = async (req, res) => {
                 message: "Loan not found."
             });
         }
+	originalLoanStatus = loan.status;
 
         if (!["active", "overdue"].includes(loan.status)) {
             return res.status(400).json({
@@ -191,7 +193,7 @@ const createLoanRepayment = async (req, res) => {
                     status: newOutstanding === 0 ? "paid" : loan.status
                 }
             },
-            { new: true, runValidators: true }
+            { returnDocument: "after", runValidators: true }
         );
 
         if (!updatedLoan) {
@@ -234,7 +236,7 @@ const createLoanRepayment = async (req, res) => {
                     },
                     {
                         $inc: { outstandingAmount: amountInPaise },
-                        $set: { status: "active" }
+                        $set: { status: originalLoanStatus }
                     }
                 );
             } catch (rollbackError) {
@@ -507,7 +509,7 @@ const updateLoanRepayment = async (req, res) => {
                         status: newStatus
                     }
                 },
-                { new: true, runValidators: true }
+                { returnDocument: "after", runValidators: true }
             );
 
             if (!updatedLoan) {
@@ -671,7 +673,7 @@ const deleteLoanRepayment = async (req, res) => {
                             : originalStatus
                 }
             },
-            { new: true, runValidators: true }
+            { returnDocument: "after", runValidators: true }
         );
 
         if (!updatedLoan) {

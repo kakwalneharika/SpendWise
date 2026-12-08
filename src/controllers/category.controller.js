@@ -159,7 +159,7 @@ const updateCategory = async (req, res) => {
             },
             updates,
             {
-                new: true,
+                returnDocument: "after",
                 runValidators: true
             }
         );
